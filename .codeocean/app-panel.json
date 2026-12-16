@@ -55,6 +55,14 @@
 			"type": "text",
 			"value_type": "string",
 			"default_value": "orientations_orientations0"
+		},
+		{
+			"id": "fcLnS7TUVS6W8WvB",
+			"name": "Allow Missing Metadata JSONs",
+			"param_name": "allow_missing_metadata",
+			"type": "text",
+			"value_type": "string",
+			"default_value": "False"
 		}
 	]
 }

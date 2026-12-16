@@ -203,6 +203,58 @@ def write_data_process(
         json.dump(json.loads(processing.model_dump_json()), f, indent=4)
 
 
+def read_metadata_json(
+    json_path, description, allow_missing=False, required_fields=()
+):
+    """Load a metadata JSON, tolerating absence only when explicitly allowed.
+
+    Session folders assembled outside the standard acquisition pipeline may lack
+    the AIND metadata JSONs. With allow_missing set, packaging proceeds from the
+    raw data and fields that can only come from metadata are omitted or marked
+    unknown downstream. Without it, absent files and absent required fields are
+    errors, so a genuine metadata problem is never silently papered over.
+    """
+    if json_path is None or not Path(json_path).is_file():
+        if not allow_missing:
+            raise FileNotFoundError(
+                f"No {description} was found. Provide the metadata, or re-run with "
+                f"--allow_missing_metadata true to package with placeholder values."
+            )
+        print(f"no {description} found; continuing without it")
+        return {}
+
+    print(f'using {description}:', json_path)
+    with open(json_path, "r") as f:
+        metadata = json.load(f)
+
+    missing_fields = [field for field in required_fields if not metadata.get(field)]
+    if missing_fields and not allow_missing:
+        raise KeyError(
+            f"{description} is missing required field(s) "
+            f"{', '.join(missing_fields)}. Provide them, or re-run with "
+            f"--allow_missing_metadata true to package with placeholder values."
+        )
+    return metadata
+
+
+def resolve_session_name(folder_path, description, allow_missing=False):
+    """Read the session name from data_description.json, else fall back to the folder name."""
+    data_description = read_metadata_json(
+        folder_path / "data_description.json",
+        f"{description} data_description.json",
+        allow_missing=allow_missing,
+        required_fields=("name",),
+    )
+    name = data_description.get("name")
+    if name:
+        return name
+    print(
+        f"{description} data_description.json has no usable name; "
+        f"falling back to folder name '{folder_path.name}'"
+    )
+    return folder_path.name
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input_session_dir", type=str, default="slap2_session")
@@ -217,8 +269,22 @@ def main():
     parser.add_argument("--rf_onset_delay", type=float, default=0.2,
                         help="Onset delay in seconds for RF response windows (default: 0.2)")
     parser.add_argument("--qc_folder_name", type=str, default="qc")
+    parser.add_argument(
+        "--allow_missing_metadata", type=str, default="false",
+        help=(
+            "Allow packaging to proceed when session metadata JSONs are absent or "
+            "incomplete, substituting folder names and placeholder values "
+            "(default: false, which requires real metadata)"
+        ),
+    )
     args = parser.parse_args()
     use_input_nwb = args.use_input_nwb.lower() in ('t', 'true')
+    allow_missing_metadata = args.allow_missing_metadata.lower() in ('t', 'true')
+    if allow_missing_metadata:
+        print(
+            "allow_missing_metadata is enabled; absent metadata will be replaced "
+            "with folder names and placeholder values."
+        )
     allow_skip_running = args.allow_skip_running.lower() in ('t', 'true')
     allow_skip_eye = args.allow_skip_eye.lower() in ('t', 'true')
     expected_n_trials = args.expected_n_trials
@@ -236,10 +302,12 @@ def main():
     eye_tracking_path = Path(args.input_eye_tracking_dir)
     if not eye_tracking_path.is_absolute():
         eye_tracking_path = data_folder / eye_tracking_path
-    with open(session_path / "data_description.json", "r") as f:
-        session_name = json.load(f)["name"]
-    with open(processed_path / "data_description.json", "r") as f:
-        processed_session_name = json.load(f)["name"]
+    session_name = resolve_session_name(
+        session_path, "session", allow_missing=allow_missing_metadata
+    )
+    processed_session_name = resolve_session_name(
+        processed_path, "processed", allow_missing=allow_missing_metadata
+    )
     print("SESSION PATH", session_path, "SESSION NAME", session_name)
     print("PROCESSED PATH", processed_path, "SESSION NAME", processed_session_name)
 
@@ -276,8 +344,8 @@ def main():
             nwb_io.write(nwb_file_obj)
 
     print("Using NWB:", result_nwb_path)
-    instrument_json_path = next(session_path.glob("instrument.json"))
-    acquisition_json_path = next(session_path.glob("acquisition.json"))
+    instrument_json_path = next(session_path.glob("instrument.json"), None)
+    acquisition_json_path = next(session_path.glob("acquisition.json"), None)
     harp_path = next(session_path.rglob('*.harp'))
     experiment_summary_path = next(processed_path.rglob('*experiment_summary.h5'))
     stim_table_csv = next((session_path / 'behavior').rglob(f'*{stim_table_pattern}*.csv'))
@@ -294,12 +362,18 @@ def main():
     if eye_tracking_paths:
         print('using eye tracking data:', eye_tracking_paths)
 
-    print('using instrument json:', instrument_json_path)
-    with open(instrument_json_path, "r") as f:
-        instrument_json = json.load(f)
-    print('using acquisition json:', acquisition_json_path)
-    with open(acquisition_json_path, "r") as f:
-        acquisition_json = json.load(f)
+    instrument_json = read_metadata_json(
+        instrument_json_path,
+        "instrument json",
+        allow_missing=allow_missing_metadata,
+        required_fields=("instrument_id", "notes"),
+    )
+    acquisition_json = read_metadata_json(
+        acquisition_json_path,
+        "acquisition json",
+        allow_missing=allow_missing_metadata,
+        required_fields=("data_streams",),
+    )
 
     with io_class(str(result_nwb_path), "r+") as nwb_io:
         nwbfile = nwb_io.read()
@@ -325,6 +399,7 @@ def main():
                 session_path,
                 qc_folder,
                 exclude_final_trial=exclude_final_trial,
+                allow_missing_metadata=allow_missing_metadata,
             )
             ophys_end_time = datetime.now().astimezone()
             # Wheel counts already share the normalized HARP clock with SLAP2.
@@ -676,6 +751,25 @@ def create_optical_channel(acquisition, imaging_channel, dmd_name):
     dmd_name: Name of the DMD/plane (e.g., 'DMD1').
     Returns: OpticalChannel object.
     """
+    if not imaging_channel:
+        # No acquisition metadata for this plane. NWB requires a float
+        # emission_lambda, so unknown becomes NaN rather than an invented value
+        # that would read as measured.
+        warnings.warn(
+            f"{dmd_name} optical channel is using placeholder values: detector and "
+            "intended measurement unknown, emission_lambda=nan.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return pynwb.ophys.OpticalChannel(
+            name=f"OpticalChannel_{dmd_name}",
+            description=(
+                "Detector and intended measurement unknown, emission wavelength "
+                "unknown (acquisition metadata unavailable)"
+            ),
+            emission_lambda=float("nan")
+        )
+
     emission_lambda = float(imaging_channel["emission_wavelength"])
     detector_name = imaging_channel["detector"]["device_name"]
     target = imaging_channel["intended_measurement"]
@@ -696,7 +790,8 @@ def channel_belongs_to_plane(dmd_name, plane_key, channel):
     return any(alias.lower() in channel_name for alias in (dmd_name, plane_key))
 
 
-def create_imaging_plane(nwbfile, dmd_name, device, acquisition_json, plane_key=None):
+def create_imaging_plane(nwbfile, dmd_name, device, acquisition_json, plane_key=None,
+                         allow_missing_metadata=False):
     plane_key = plane_key or dmd_name
     """
     Create an ImagingPlane object for a given DMD and add it to the NWBFile.
@@ -706,38 +801,66 @@ def create_imaging_plane(nwbfile, dmd_name, device, acquisition_json, plane_key=
     instrument_json: Dictionary with instrument metadata (expects 'light_sources' and 'detectors').
     Returns: ImagingPlane object.
     """
-    this_plane_channels = [
-        channel
-        for stream in acquisition_json["data_streams"]
+    imaging_configs = [
+        config
+        for stream in acquisition_json.get("data_streams", [])
         for config in stream["configurations"]
         if config["object_type"] == "Imaging config"
+    ]
+    this_plane_channels = [
+        channel
+        for config in imaging_configs
         for channel in config["channels"]
         if channel_belongs_to_plane(dmd_name, plane_key, channel)
     ]
-    assert this_plane_channels, f"No channels found in metadata for plane {dmd_name}"
     this_plane_images = [
         image
-        for stream in acquisition_json["data_streams"]
-        for config in stream["configurations"]
-        if config["object_type"] == "Imaging config"
+        for config in imaging_configs
         for image in config["images"]
         if channel_belongs_to_plane(dmd_name, plane_key, image)
     ]
 
-    excitation_lambda = this_plane_channels[0]["light_sources"][0]["wavelength"]
-    imaging_rate = min(this_plane_images[0]["planes"][0]["frame_rates"])
-
-    indicators = [channel["intended_measurement"] for channel in this_plane_channels]
-    location = this_plane_images[0]["planes"][0]["targeted_structure"]["acronym"]
+    if allow_missing_metadata and not this_plane_channels:
+        # Fields NWB requires get explicit placeholders; imaging_rate is optional
+        # and is left unset rather than filled with an invented frame rate.
+        print(
+            f"no acquisition metadata found for plane {dmd_name}; using placeholder "
+            "imaging plane fields"
+        )
+        plane_channels = [{}]
+        excitation_lambda = float("nan")
+        imaging_rate = None
+        indicator = "unknown"
+        location = "unknown"
+        description = (
+            f"Imaging plane for {dmd_name}. Indicator, targeted structure and "
+            "excitation wavelength unknown (acquisition metadata unavailable)."
+        )
+    else:
+        assert this_plane_channels, f"No channels found in metadata for plane {dmd_name}"
+        plane_channels = this_plane_channels
+        raw_excitation_lambda = this_plane_channels[0]["light_sources"][0]["wavelength"]
+        raw_imaging_rate = min(this_plane_images[0]["planes"][0]["frame_rates"])
+        excitation_lambda = (
+            float(raw_excitation_lambda) if raw_excitation_lambda is not None else 920.0
+        )
+        imaging_rate = float(raw_imaging_rate) if raw_imaging_rate is not None else 30.0
+        indicator = ", ".join(
+            channel["intended_measurement"] for channel in this_plane_channels
+        )
+        location = this_plane_images[0]["planes"][0]["targeted_structure"]["acronym"]
+        description = f"Imaging plane for {dmd_name}"
 
     imaging_plane = nwbfile.create_imaging_plane(
         name=f"ImagingPlane_{dmd_name}",
-        optical_channel=[create_optical_channel(acquisition_json, c, dmd_name) for c in this_plane_channels],
-        description=f"Imaging plane for {dmd_name}",
+        optical_channel=[
+            create_optical_channel(acquisition_json, c, dmd_name) for c in plane_channels
+        ],
+        description=description,
         device=device,
-        excitation_lambda=float(excitation_lambda) if excitation_lambda is not None else 920.0,
-        imaging_rate=float(imaging_rate) if imaging_rate is not None else 30.0,
-        indicator=", ".join(indicators),
+        excitation_lambda=excitation_lambda,
+        imaging_rate=imaging_rate,
+        indicator=indicator,
         location=location,
         manifold=None
     )
@@ -1310,11 +1433,32 @@ def create_device(nwbfile, instrument_json):
     instrument_json: Dictionary with instrument metadata.
     Returns: Device object.
     """
-    name = instrument_json["instrument_id"]
+    # NWB requires a device name, so an absent instrument_id becomes an explicit
+    # placeholder rather than a plausible-looking guess. Every other field is
+    # optional and is omitted from the description when metadata does not supply it.
+    name = instrument_json.get("instrument_id") or "UNKNOWN_SLAP2_INSTRUMENT"
     manufacturer = "MBF Bioscience"
-    calibrations = instrument_json.get("calibrations",[])
-    last_calibrated = calibrations[-1] if calibrations else None
-    description = f"Slap2 microscope. Temperature control: {instrument_json.get('temperature_control',None)}, Humidity control: {instrument_json.get('humidity_control',None)}. Calibration date: {last_calibrated}. Notes: {instrument_json['notes']}"
+    calibrations = instrument_json.get("calibrations", [])
+    description_parts = ["Slap2 microscope."]
+    for label, value in (
+        ("Temperature control", instrument_json.get("temperature_control")),
+        ("Humidity control", instrument_json.get("humidity_control")),
+        ("Calibration date", calibrations[-1] if calibrations else None),
+        ("Notes", instrument_json.get("notes")),
+    ):
+        if value is not None:
+            description_parts.append(f"{label}: {value}.")
+    if not instrument_json:
+        warnings.warn(
+            f"Instrument device is using placeholder values: name={name}, "
+            "calibration and control fields omitted.",
+            UserWarning,
+            stacklevel=2,
+        )
+        description_parts.append(
+            "Instrument metadata unavailable (no instrument.json in session folder)."
+        )
+    description = " ".join(description_parts)
     device = nwbfile.create_device(
         name=name,
         description=description,
@@ -1359,6 +1503,7 @@ def add_ophys_to_nwb(
     session_path,
     qc_folder=None,
     exclude_final_trial=False,
+    allow_missing_metadata=False,
 ):
     """
     Build the full ophys structure in the NWB file, iterating over DMDs (planes).
@@ -1427,7 +1572,10 @@ def add_ophys_to_nwb(
     )
 
     for plane, dmd_name, dmd_num, meta_paths, dat_paths, _ in plane_inputs:
-        imaging_plane = create_imaging_plane(nwbfile, dmd_name, device, acquisition_json, plane_key=plane)
+        imaging_plane = create_imaging_plane(
+            nwbfile, dmd_name, device, acquisition_json, plane_key=plane,
+            allow_missing_metadata=allow_missing_metadata,
+        )
         add_mean_images(experiment_summary, dmd_name, ophys_mod, plane_key=plane)
         if plane not in source_planes:
             continue
