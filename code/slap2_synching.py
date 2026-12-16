@@ -241,7 +241,8 @@ def get_trial_num_cycles(dat_paths, n_trials):
     """
     Read numCycles from each .dat file and return a per-trial array of length n_trials.
 
-    Trial index is parsed from the TRIAL\\d+ token in the filename (0-based).
+    Trial index is parsed from the filename. Bare CYCLE recordings are one
+    logical continuous trial.
     Any trial index with no corresponding .dat file is filled with 0.
 
     Parameters
@@ -257,11 +258,16 @@ def get_trial_num_cycles(dat_paths, n_trials):
     """
     trial_num_cycles = np.zeros(n_trials, dtype=int)
     for dat_path in dat_paths:
-        m = re.search(r'TRIAL(\d+)', dat_path.name, re.IGNORECASE)
-        if m is None:
+        trial_match = re.search(r'TRIAL(\d+)', dat_path.name, re.IGNORECASE)
+        if trial_match is not None:
+            trial_idx = int(trial_match.group(1)) - 1
+        elif re.search(
+            r'_DMD\d+-CYCLE-?\d+\.dat$', dat_path.name, re.IGNORECASE
+        ):
+            trial_idx = 0
+        else:
             print(f'WARNING: could not parse trial index from {dat_path.name}, skipping.')
             continue
-        trial_idx = int(m.group(1)) - 1  # MATLAB 1-based -> Python 0-based
         if trial_idx < 0 or trial_idx >= n_trials:
             print(f'WARNING: trial index {trial_idx} in {dat_path.name} exceeds n_trials={n_trials}, skipping.')
             continue

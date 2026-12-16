@@ -32,6 +32,19 @@ class GetTrialNumCyclesTests(unittest.TestCase):
 
         np.testing.assert_array_equal(result, [6000, 1200])
 
+    @patch("slap2_synching.read_dat_num_cycles", side_effect=[3000, 1200])
+    def test_sums_bare_cycle_chunks_into_logical_trial_one(
+        self, read_dat_num_cycles
+    ):
+        dat_paths = [
+            Path("acquisition_20260917_153810_DMD1-CYCLE-000000.dat"),
+            Path("acquisition_20260917_153810_DMD1-CYCLE-003000.dat"),
+        ]
+
+        result = get_trial_num_cycles(dat_paths, n_trials=1)
+
+        np.testing.assert_array_equal(result, [4200])
+
 
 def _build_cycle_clock(group_sizes, period=0.02, gap=1.0):
     cycle_starts = []

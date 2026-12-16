@@ -17,6 +17,18 @@ class ParseDatFileTests(unittest.TestCase):
         self.assertEqual(result.dmd_number, 2)
         self.assertEqual(result.trial_number, 3)
         self.assertEqual(result.cycle_offset, 6000)
+        self.assertTrue(result.has_explicit_trial)
+
+    def test_parses_bare_continuous_cycle_as_logical_trial_one(self):
+        result = parse_dat_file(Path(
+            "acquisition_20260917_153810_DMD2-CYCLE-006000.dat"
+        ))
+
+        self.assertEqual(result.acquisition_prefix, "acquisition_20260917_153810")
+        self.assertEqual(result.dmd_number, 2)
+        self.assertEqual(result.trial_number, 1)
+        self.assertEqual(result.cycle_offset, 6000)
+        self.assertFalse(result.has_explicit_trial)
 
 
 class ValidateDatFilesTests(unittest.TestCase):
@@ -37,6 +49,26 @@ class ValidateDatFilesTests(unittest.TestCase):
             Path("acquisition_20251111_144104_DMD1-TRIAL000001.dat"),
             Path("acquisition_20251111_144104_DMD1-TRIAL000002.dat"),
         ], Mock())
+
+    def test_accepts_contiguous_bare_cycle_chunks(self):
+        dat_paths = [
+            Path("acquisition_20260917_153810_DMD1-CYCLE-000000.dat"),
+            Path("acquisition_20260917_153810_DMD1-CYCLE-003000.dat"),
+        ]
+        read_cycle_count = Mock(return_value=3000)
+
+        validate_dat_files(dat_paths, read_cycle_count)
+
+        read_cycle_count.assert_called_once_with(dat_paths[0])
+
+    def test_rejects_mixed_bare_and_trial_labeled_chunks(self):
+        dat_paths = [
+            Path("acquisition_20260917_153810_DMD1-CYCLE-000000.dat"),
+            Path("acquisition_20260917_153810_DMD1-TRIAL000002-CYCLE-003000.dat"),
+        ]
+
+        with self.assertRaisesRegex(ValueError, "Mixed bare and TRIAL-labeled"):
+            validate_dat_files(dat_paths, Mock())
 
     def test_rejects_cycle_chunk_gap(self):
         dat_paths = [

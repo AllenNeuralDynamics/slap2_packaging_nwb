@@ -492,6 +492,12 @@ def infer_continuous_slap2_mode(experiment_summary, plane_inputs, harp_data):
         return False
     if any(dat_file.cycle_offset is None for dat_file in parsed_dat_files):
         return False
+    explicit_trial_flags = {
+        dat_file.has_explicit_trial for dat_file in parsed_dat_files
+    }
+    if len(explicit_trial_flags) != 1:
+        return False
+    bare_continuous = explicit_trial_flags == {False}
 
     dmd_trial_numbers = {}
     for dat_file in parsed_dat_files:
@@ -504,7 +510,7 @@ def infer_continuous_slap2_mode(experiment_summary, plane_inputs, harp_data):
         return False
 
     for plane, _, _, _, _, n_summary_trials in plane_inputs:
-        if n_summary_trials <= 1:
+        if n_summary_trials <= 1 and not bare_continuous:
             return False
         frame_info = experiment_summary[plane]['frame_info']
         trial_num_frames = np.asarray(
@@ -529,11 +535,17 @@ def infer_continuous_slap2_mode(experiment_summary, plane_inputs, harp_data):
             chunk_steps = np.diff(chunk)
             positive_steps.extend(chunk_steps[chunk_steps > 0])
 
-        if len(nonempty_chunks) <= 1 or not positive_steps:
+        if not nonempty_chunks:
             return False
-        max_continuation_gap = 1.5 * float(np.percentile(positive_steps, 99))
         if int(nonempty_chunks[0][1][0]) < 1:
             return False
+        if len(nonempty_chunks) == 1:
+            if bare_continuous:
+                continue
+            return False
+        if not positive_steps:
+            return False
+        max_continuation_gap = 1.5 * float(np.percentile(positive_steps, 99))
         for (previous_idx, previous), (current_idx, current) in zip(
             nonempty_chunks, nonempty_chunks[1:]
         ):
@@ -1373,57 +1385,75 @@ def add_fluorescence(fluorescence, timestamps, dmd_name, roi_table, ophys_mod):
 def add_mean_images(experiment_summary, dmd_name, ophys_mod, plane_key=None):
     plane_key = plane_key or dmd_name
     """
-    Add registered and motion-corrected mean and activity images for a DMD to the ophys ProcessingModule as ImageSeries objects.
+    Add available registered mean and activity images for a DMD as ImageSeries objects.
     mean_im: shape (channels, height, width) from HDF5 — channel axis is inferred as the smallest dimension.
     act_im: shape (height, width) from HDF5.
     Each channel of the mean image is stored as a single-frame ImageSeries.
     The activity image is stored as a single-frame ImageSeries.
     """
-    mean_im = experiment_summary[plane_key]['visualizations']['mean_im'][()]
-    act_im = experiment_summary[plane_key]['visualizations']['act_im'][()]
+    visualizations = experiment_summary[plane_key].get('visualizations')
+    mean_dataset = None if visualizations is None else visualizations.get('mean_im')
+    act_dataset = None if visualizations is None else visualizations.get('act_im')
 
-    if mean_im.ndim == 2:
-        mean_im = mean_im[None, ...]  # add channel dim: (1, height, width)
-    elif mean_im.ndim == 4:
-        # Newer format: (H, W, Z, C) — max-project along Z (axis 2) to get (H, W, C)
-        print(f"add_mean_images: {dmd_name} mean_im is 4D {mean_im.shape}, max-projecting along Z axis")
-        mean_im = mean_im.max(axis=2)
-        # fall through to 3D handling below
-    
-    if mean_im.ndim == 3:
-        # Channel axis is whichever dimension is smallest (2 channels << image pixels)
-        ch_axis = int(np.argmin(mean_im.shape))
-        if ch_axis != 0:
-            print(f"add_mean_images: reordering {dmd_name} mean_im axes from {mean_im.shape} "
-                  f"(channel axis detected at position {ch_axis})")
-            mean_im = np.moveaxis(mean_im, ch_axis, 0)
-    elif mean_im.ndim != 2:
-        raise ValueError(f"Unexpected mean_im ndim={mean_im.ndim} for {dmd_name}, shape={mean_im.shape}")
+    if mean_dataset is None:
+        warnings.warn(
+            f"{plane_key} has no visualizations/mean_im; omitting its mean image from NWB.",
+            UserWarning,
+            stacklevel=2,
+        )
+    else:
+        mean_im = mean_dataset[()]
 
-    n_channels = mean_im.shape[0]
-    if n_channels > 10:
-        raise ValueError(f"Inferred {n_channels} channels for {dmd_name} mean_im — "
-                         f"shape {mean_im.shape} looks wrong after axis reorder")
+        if mean_im.ndim == 2:
+            mean_im = mean_im[None, ...]  # add channel dim: (1, height, width)
+        elif mean_im.ndim == 4:
+            # Newer format: (H, W, Z, C) — max-project along Z (axis 2) to get (H, W, C)
+            print(f"add_mean_images: {dmd_name} mean_im is 4D {mean_im.shape}, max-projecting along Z axis")
+            mean_im = mean_im.max(axis=2)
+            # fall through to 3D handling below
+        if mean_im.ndim == 3:
+            # Channel axis is whichever dimension is smallest (2 channels << image pixels)
+            ch_axis = int(np.argmin(mean_im.shape))
+            if ch_axis != 0:
+                print(f"add_mean_images: reordering {dmd_name} mean_im axes from {mean_im.shape} "
+                      f"(channel axis detected at position {ch_axis})")
+                mean_im = np.moveaxis(mean_im, ch_axis, 0)
+        elif mean_im.ndim != 2:
+            raise ValueError(f"Unexpected mean_im ndim={mean_im.ndim} for {dmd_name}, shape={mean_im.shape}")
 
-    for ch in range(n_channels):
-        mean_image_series = pynwb.image.ImageSeries(
-            name=f"{dmd_name}_mean_image_channel{ch}",
-            data=mean_im[ch][None, ...],  # shape (1, height, width)
+        n_channels = mean_im.shape[0]
+        if n_channels > 10:
+            raise ValueError(f"Inferred {n_channels} channels for {dmd_name} mean_im — "
+                             f"shape {mean_im.shape} looks wrong after axis reorder")
+
+        for ch in range(n_channels):
+            mean_image_series = pynwb.image.ImageSeries(
+                name=f"{dmd_name}_mean_image_channel{ch}",
+                data=mean_im[ch][None, ...],  # shape (1, height, width)
+                unit='a.u.',
+                format='raw',
+                timestamps=[0.0],
+                description=f"Registered mean image for {dmd_name}, channel {ch} (motion corrected)"
+            )
+            ophys_mod.add_data_interface(mean_image_series)
+
+    if act_dataset is None:
+        warnings.warn(
+            f"{plane_key} has no visualizations/act_im; omitting its activity image from NWB.",
+            UserWarning,
+            stacklevel=2,
+        )
+    else:
+        act_im = act_dataset[()]
+        act_image_series = pynwb.image.ImageSeries(
+            name=f"{dmd_name}_activity_image",
+            data=act_im[None, ...],  # shape (1, height, width)
             unit='a.u.',
             format='raw',
             timestamps=[0.0],
-            description=f"Registered mean image for {dmd_name}, channel {ch} (motion corrected)"
+            description=f"Registered activity image for {dmd_name} (motion corrected)"
         )
-        ophys_mod.add_data_interface(mean_image_series)
-    act_image_series = pynwb.image.ImageSeries(
-        name=f"{dmd_name}_activity_image",
-        data=act_im[None, ...],  # shape (1, height, width)
-        unit='a.u.',
-        format='raw',
-        timestamps=[0.0],
-        description=f"Registered activity image for {dmd_name} (motion corrected)"
-    )
-    ophys_mod.add_data_interface(act_image_series)
+        ophys_mod.add_data_interface(act_image_series)
 
 
 def create_device(nwbfile, instrument_json):
@@ -1528,7 +1558,11 @@ def add_ophys_to_nwb(
         if not dmd_name:
             continue
         meta_paths = list(session_path.rglob(f"*DMD{dmd_num}.meta"))
-        dat_paths = list(session_path.rglob(f"*DMD{dmd_num}-TRIAL*.dat"))
+        dat_paths = sorted(set(
+            session_path.rglob(f"*DMD{dmd_num}-TRIAL*.dat")
+        ) | set(
+            session_path.rglob(f"*DMD{dmd_num}-CYCLE*.dat")
+        ))
         n_summary_trials = len(experiment_summary[plane]['frame_info']['trial_num_frames'][()][0])
         plane_inputs.append((plane, dmd_name, dmd_num, meta_paths, dat_paths, n_summary_trials))
 

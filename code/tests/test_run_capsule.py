@@ -1,4 +1,5 @@
 import unittest
+import warnings
 from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from run_capsule import (
+    add_mean_images,
     ensure_was_generated_by,
     filter_slap2_acquisition,
     filter_planes_with_sources,
@@ -17,6 +19,56 @@ from run_capsule import (
     resolve_slap2_acquisition,
     trim_unterminated_harp_trial,
 )
+
+
+class FakeOphysModule:
+    def __init__(self):
+        self.data_interfaces = []
+
+    def add_data_interface(self, interface):
+        self.data_interfaces.append(interface)
+
+
+class AddMeanImagesTests(unittest.TestCase):
+    def test_packages_mean_image_when_activity_image_is_missing(self):
+        summary = {
+            "Path1": {"visualizations": {"mean_im": np.ones((2, 4, 5))}}
+        }
+        ophys_mod = FakeOphysModule()
+
+        with self.assertWarnsRegex(UserWarning, "no visualizations/act_im"):
+            add_mean_images(summary, "DMD1", ophys_mod, plane_key="Path1")
+
+        self.assertEqual(
+            [interface.name for interface in ophys_mod.data_interfaces],
+            ["DMD1_mean_image_channel0", "DMD1_mean_image_channel1"],
+        )
+
+    def test_packages_activity_image_when_mean_image_is_missing(self):
+        summary = {
+            "Path1": {"visualizations": {"act_im": np.ones((4, 5))}}
+        }
+        ophys_mod = FakeOphysModule()
+
+        with self.assertWarnsRegex(UserWarning, "no visualizations/mean_im"):
+            add_mean_images(summary, "DMD1", ophys_mod, plane_key="Path1")
+
+        self.assertEqual(
+            [interface.name for interface in ophys_mod.data_interfaces],
+            ["DMD1_activity_image"],
+        )
+
+    def test_warns_for_each_image_when_visualizations_are_missing(self):
+        ophys_mod = FakeOphysModule()
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            add_mean_images({"Path1": {}}, "DMD1", ophys_mod, plane_key="Path1")
+
+        self.assertEqual(len(caught), 2)
+        self.assertIn("visualizations/mean_im", str(caught[0].message))
+        self.assertIn("visualizations/act_im", str(caught[1].message))
+        self.assertEqual(ophys_mod.data_interfaces, [])
 
 
 class ReadStimCsvTests(unittest.TestCase):
@@ -276,7 +328,7 @@ class InferContinuousSlap2ModeTests(unittest.TestCase):
         }
 
     @staticmethod
-    def plane_inputs(trial_number=1):
+    def plane_inputs(trial_number=1, bare_cycle=False, n_summary_trials=2):
         return [
             (
                 f"Path{dmd_number}",
@@ -285,9 +337,11 @@ class InferContinuousSlap2ModeTests(unittest.TestCase):
                 [],
                 [Path(
                     "acquisition_20260917_130000_"
-                    f"DMD{dmd_number}-TRIAL{trial_number:06d}-CYCLE-000000.dat"
+                    f"DMD{dmd_number}"
+                    f"{'-TRIAL' + format(trial_number, '06d') if not bare_cycle else ''}"
+                    "-CYCLE-000000.dat"
                 )],
-                2,
+                n_summary_trials,
             )
             for dmd_number in (1, 2)
         ]
@@ -308,6 +362,30 @@ class InferContinuousSlap2ModeTests(unittest.TestCase):
         self.assertTrue(infer_continuous_slap2_mode(
             self.experiment_summary(), self.plane_inputs(),
             self.harp_data(ends=())
+        ))
+
+    def test_detects_single_summary_chunk_for_bare_cycle_recording(self):
+        summary = self.experiment_summary()
+        for plane in summary.values():
+            plane["frame_info"]["trial_num_frames"] = np.asarray([[3]])
+            plane["frame_info"]["frame_line_idxs"] = np.asarray([[1, 50, 100]])
+
+        self.assertTrue(infer_continuous_slap2_mode(
+            summary,
+            self.plane_inputs(bare_cycle=True, n_summary_trials=1),
+            self.harp_data(),
+        ))
+
+    def test_rejects_single_summary_chunk_with_explicit_trial_label(self):
+        summary = self.experiment_summary()
+        for plane in summary.values():
+            plane["frame_info"]["trial_num_frames"] = np.asarray([[3]])
+            plane["frame_info"]["frame_line_idxs"] = np.asarray([[1, 50, 100]])
+
+        self.assertFalse(infer_continuous_slap2_mode(
+            summary,
+            self.plane_inputs(n_summary_trials=1),
+            self.harp_data(),
         ))
 
     def test_detects_partial_first_chunk_with_continued_line_indices(self):

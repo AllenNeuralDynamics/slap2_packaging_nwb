@@ -11,13 +11,14 @@ class DatFileInfo:
     dmd_number: int
     trial_number: int
     cycle_offset: int | None
+    has_explicit_trial: bool
 
 
 SLAP2_DAT_PATTERN = re.compile(
     r'^(?P<prefix>.+_(?P<timestamp>\d{8}_\d{6}))_DMD'
-    r'(?P<dmd>\d+)-TRIAL(?P<trial>\d+)'
+    r'(?P<dmd>\d+)(?:-TRIAL(?P<trial>\d+))?'
     # Newer acquisitions can split one logical trial into cycle-based chunks.
-    r'(?:-CYCLE-(?P<cycle>\d+))?\.dat$',
+    r'(?:-CYCLE-?(?P<cycle>\d+))?\.dat$',
     re.IGNORECASE,
 )
 
@@ -25,35 +26,53 @@ SLAP2_DAT_PATTERN = re.compile(
 def parse_dat_file(dat_path):
     """Parse legacy and cycle-chunked SLAP2 .dat filenames."""
     match = SLAP2_DAT_PATTERN.match(dat_path.name)
-    if match is None:
+    if match is None or (match.group('trial') is None and match.group('cycle') is None):
         raise ValueError(
             f"Unsupported SLAP2 .dat filename format: {dat_path.name}. Expected "
             f"<label>_YYYYMMDD_HHMMSS_DMD<number>-TRIAL<number>.dat or "
-            f"<label>_YYYYMMDD_HHMMSS_DMD<number>-TRIAL<number>-"
+            f"<label>_YYYYMMDD_HHMMSS_DMD<number>[-TRIAL<number>]-"
             f"CYCLE-<offset>.dat."
         )
+    trial = match.group('trial')
     cycle = match.group('cycle')
     return DatFileInfo(
         path=dat_path,
         acquisition_prefix=match.group('prefix'),
         acquisition_timestamp=match.group('timestamp'),
         dmd_number=int(match.group('dmd')),
-        trial_number=int(match.group('trial')),
+        # A bare CYCLE recording is one logical continuous acquisition.
+        trial_number=1 if trial is None else int(trial),
         cycle_offset=None if cycle is None else int(cycle),
+        has_explicit_trial=trial is not None,
     )
 
 
 def validate_dat_files(dat_paths, read_cycle_count):
     """Validate that each retained SLAP2 trial has a coherent .dat layout."""
     groups = {}
+    naming_modes = {}
     for dat_path in dat_paths:
         dat_file = parse_dat_file(dat_path)
+        acquisition_key = (
+            dat_file.acquisition_prefix.lower(),
+            dat_file.dmd_number,
+        )
+        naming_modes.setdefault(acquisition_key, set()).add(
+            dat_file.has_explicit_trial
+        )
         key = (
             dat_file.acquisition_prefix.lower(),
             dat_file.dmd_number,
             dat_file.trial_number,
         )
         groups.setdefault(key, []).append(dat_file)
+
+    for (prefix, dmd_number), modes in naming_modes.items():
+        if len(modes) != 1:
+            raise ValueError(
+                f"Mixed bare and TRIAL-labeled cycle chunks for {prefix}, "
+                f"DMD{dmd_number}."
+            )
 
     for (prefix, dmd_number, trial_number), dat_files in groups.items():
         chunked = [dat_file.cycle_offset is not None for dat_file in dat_files]
