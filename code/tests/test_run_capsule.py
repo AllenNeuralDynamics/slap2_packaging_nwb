@@ -1,3 +1,4 @@
+import argparse
 import unittest
 import warnings
 from unittest.mock import patch
@@ -8,6 +9,8 @@ import numpy as np
 import pandas as pd
 
 from run_capsule import (
+    add_derived_dff,
+    add_fluorescence,
     add_mean_images,
     ensure_was_generated_by,
     filter_slap2_acquisition,
@@ -15,8 +18,12 @@ from run_capsule import (
     find_eye_tracking_paths,
     find_slap2_trial_index,
     infer_continuous_slap2_mode,
+    load_temporal_traces,
+    parse_optional_polarity,
+    read_summary_polarity,
     read_stim_csv,
     resolve_slap2_acquisition,
+    resolve_summary_polarity,
     trim_unterminated_harp_trial,
 )
 
@@ -27,6 +34,159 @@ class FakeOphysModule:
 
     def add_data_interface(self, interface):
         self.data_interfaces.append(interface)
+
+
+class Dataset:
+    def __init__(self, value):
+        self.value = np.asarray(value)
+
+    def __getitem__(self, _key):
+        return self.value
+
+
+class TemporalTraceTests(unittest.TestCase):
+    def test_cli_polarity_parser_accepts_none_string_and_integers(self):
+        self.assertIsNone(parse_optional_polarity(None))
+        self.assertIsNone(parse_optional_polarity('None'))
+        self.assertIsNone(parse_optional_polarity(' none '))
+        self.assertEqual(parse_optional_polarity('1'), 1)
+        self.assertEqual(parse_optional_polarity('-1'), -1)
+
+    def test_cli_polarity_parser_rejects_other_values(self):
+        for value in ('0', '2', '1.0', 'positive'):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                parse_optional_polarity(value)
+
+    def test_reads_root_or_parameter_polarity(self):
+        self.assertEqual(read_summary_polarity({'polarity': Dataset([-1])}), -1)
+        self.assertEqual(
+            read_summary_polarity({'params/polarity': Dataset([1])}),
+            1,
+        )
+        self.assertIsNone(read_summary_polarity({'polarity': Dataset([0])}))
+
+    def test_summary_polarity_uses_override_only_when_missing(self):
+        self.assertEqual(resolve_summary_polarity({}, -1), -1)
+        self.assertEqual(
+            resolve_summary_polarity({'polarity': Dataset([1])}, None),
+            1,
+        )
+        self.assertEqual(
+            resolve_summary_polarity({'polarity': Dataset([1])}, 1),
+            1,
+        )
+
+    def test_summary_polarity_rejects_conflicting_override(self):
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            resolve_summary_polarity({'polarity': Dataset([1])}, -1)
+
+    def test_normalizes_uppercase_f0_and_loads_all_supported_traces(self):
+        sources = {
+            name: Dataset(np.ones((3, 1, 2)))
+            for name in ('raw_f', 'F0', 'dF', 'dF_denoised', 'events', 'dff')
+        }
+        sources['ignored'] = Dataset(np.zeros(1))
+
+        traces = load_temporal_traces(sources)
+
+        self.assertEqual(
+            set(traces),
+            {'raw_f', 'f0', 'dF', 'dF_denoised', 'events', 'dff'},
+        )
+
+    def test_rejects_duplicate_f0_spellings(self):
+        with self.assertRaisesRegex(ValueError, "both f0 and F0"):
+            load_temporal_traces({'f0': Dataset([1]), 'F0': Dataset([1])})
+
+    def test_preserves_provided_dff(self):
+        expected = np.asarray([[[3.0]]])
+        traces = {'dff': expected}
+
+        self.assertIs(add_derived_dff(traces, None, 'DMD1')['dff'], expected)
+
+    def test_derives_dff_from_denoised_df_and_polarity(self):
+        traces = {
+            'f0': np.asarray([[[10.0]], [[10.0]]]),
+            'dF_denoised': np.asarray([[[-2.0]], [[2.0]]]),
+        }
+
+        result = add_derived_dff(traces, -1, 'DMD1')
+
+        np.testing.assert_allclose(result['dff'].ravel(), [0.2, -0.2], atol=1e-6)
+
+    def test_derives_dff_from_df_when_denoised_df_is_absent(self):
+        traces = {
+            'f0': np.asarray([[[10.0]], [[10.0]]]),
+            'dF': np.asarray([[[-2.0]], [[2.0]]]),
+        }
+
+        result = add_derived_dff(traces, -1, 'DMD1')
+
+        np.testing.assert_allclose(result['dff'].ravel(), [0.2, -0.2], atol=1e-6)
+
+    def test_derives_dff_from_raw_f_and_polarity(self):
+        traces = {
+            'f0': np.asarray([[[10.0]], [[10.0]]]),
+            'raw_f': np.asarray([[[8.0]], [[12.0]]]),
+        }
+
+        result = add_derived_dff(traces, -1, 'DMD1')
+
+        np.testing.assert_allclose(result['dff'].ravel(), [0.2, -0.2], atol=1e-6)
+
+    def test_warns_when_dff_materials_are_incomplete(self):
+        with self.assertWarnsRegex(UserWarning, "missing polarity"):
+            traces = add_derived_dff({'f0': np.ones((2, 1, 1))}, None, 'DMD1')
+        self.assertNotIn('dff', traces)
+
+    def test_warns_when_no_supported_traces_are_present(self):
+        with self.assertWarnsRegex(UserWarning, "none of the supported temporal traces"):
+            self.assertEqual(add_derived_dff({}, 1, 'DMD1'), {})
+
+    def test_packages_every_available_trace_and_channel(self):
+        class FakeFluorescence:
+            def __init__(self, name):
+                self.name = name
+                self.roi_response_series = []
+
+            def add_roi_response_series(self, series):
+                self.roi_response_series.append(series)
+
+        class FakeSeries:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+        traces = {
+            'raw_f': np.ones((3, 1, 2)),
+            'f0': np.ones((3, 2, 2)),
+            'dF': np.ones((3, 1, 2)),
+            'dF_denoised': np.ones((3, 1, 2)),
+            'events': np.ones((3, 1, 2)),
+            'dff': np.ones((3, 1, 2)),
+        }
+        ophys_mod = FakeOphysModule()
+
+        with patch('run_capsule.pynwb.ophys.Fluorescence', FakeFluorescence), patch(
+            'run_capsule.pynwb.ophys.RoiResponseSeries', FakeSeries
+        ):
+            add_fluorescence(traces, np.arange(3), 'DMD1', object(), ophys_mod)
+
+        names = {
+            series.name
+            for series in ophys_mod.data_interfaces[0].roi_response_series
+        }
+        self.assertEqual(
+            names,
+            {
+                'DMD1_raw_f_green',
+                'DMD1_f0_green',
+                'DMD1_f0_red',
+                'DMD1_dF_green',
+                'DMD1_dF_denoised_green',
+                'DMD1_events_green',
+                'DMD1_dff_green',
+            },
+        )
 
 
 class AddMeanImagesTests(unittest.TestCase):
@@ -519,15 +679,14 @@ class TrimUnterminatedProcessedTrialTests(unittest.TestCase):
             [Path("acquisition_20251111_144104_DMD1.meta")],
             np.asarray([2, 3]),
             values,
-            values,
-            values,
-            values,
+            {'f0': values, 'dF_denoised': values, 'events': values},
             acquisition_resolution,
         )
 
         np.testing.assert_array_equal(result["trial_num_frames"], [2])
-        for key in ("frame_line_idxs", "F0", "dF_denoised", "events"):
-            np.testing.assert_array_equal(result[key], [0, 1])
+        np.testing.assert_array_equal(result["frame_line_idxs"], [0, 1])
+        for key in ("f0", "dF_denoised", "events"):
+            np.testing.assert_array_equal(result["traces"][key], [0, 1])
         self.assertEqual(result["dat_paths"], dat_paths[:1])
 
 

@@ -34,6 +34,21 @@ data_folder = Path("../data")
 results_folder = Path("../results")
 
 
+def parse_optional_polarity(value):
+    """Parse a Code Ocean CLI polarity value into None, 1, or -1."""
+    if value is None or str(value).strip().lower() == 'none':
+        return None
+    try:
+        polarity = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "polarity must be None, 1, or -1"
+        ) from error
+    if polarity not in (-1, 1) or str(value).strip() not in ('1', '-1'):
+        raise argparse.ArgumentTypeError("polarity must be None, 1, or -1")
+    return polarity
+
+
 def ensure_was_generated_by(nwbfile):
     """Populate empty NWB software provenance with the installed package version."""
     was_generated_by = nwbfile.was_generated_by
@@ -266,6 +281,15 @@ def main():
     parser.add_argument("--allow_skip_running", type=str, default="false")
     parser.add_argument("--allow_skip_eye", type=str, default="false")
     parser.add_argument("--expected_n_trials", type=int, default=None)
+    parser.add_argument(
+        "--polarity",
+        type=parse_optional_polarity,
+        default=None,
+        help=(
+            "Fallback polarity used only when experiment_summary.h5 has none; "
+            "accepts None, 1, or -1 (default: None)"
+        ),
+    )
     parser.add_argument("--rf_onset_delay", type=float, default=0.2,
                         help="Onset delay in seconds for RF response windows (default: 0.2)")
     parser.add_argument("--qc_folder_name", type=str, default="qc")
@@ -288,6 +312,7 @@ def main():
     allow_skip_running = args.allow_skip_running.lower() in ('t', 'true')
     allow_skip_eye = args.allow_skip_eye.lower() in ('t', 'true')
     expected_n_trials = args.expected_n_trials
+    polarity_override = args.polarity
     rf_onset_delay = args.rf_onset_delay
     qc_folder_name = args.qc_folder_name
     input_nwb_dir = data_folder / Path(args.input_nwb_dir)
@@ -400,6 +425,7 @@ def main():
                 qc_folder,
                 exclude_final_trial=exclude_final_trial,
                 allow_missing_metadata=allow_missing_metadata,
+                polarity_override=polarity_override,
             )
             ophys_end_time = datetime.now().astimezone()
             # Wheel counts already share the normalized HARP clock with SLAP2.
@@ -445,6 +471,7 @@ def main():
             "allow_skip_running": allow_skip_running,
             "allow_skip_eye": allow_skip_eye,
             "expected_n_trials": expected_n_trials,
+            "polarity": polarity_override,
             "rf_onset_delay": rf_onset_delay,
             "stimulus_timing": stimulus_timing_metadata,
         },
@@ -1059,9 +1086,7 @@ def filter_slap2_acquisition(
     meta_paths,
     trial_num_frames,
     frame_line_idxs,
-    f0_data,
-    df_denoised_data,
-    events_data,
+    traces,
     acquisition_resolution,
 ):
     """Apply shared leading and trailing trial exclusions to one DMD."""
@@ -1105,12 +1130,7 @@ def filter_slap2_acquisition(
         )
 
     expected_samples = int(np.sum(trial_num_frames))
-    sample_arrays = {
-        'frame_line_idxs': frame_line_idxs,
-        'F0': f0_data,
-        'dF_denoised': df_denoised_data,
-        'events': events_data,
-    }
+    sample_arrays = {'frame_line_idxs': frame_line_idxs, **traces}
     for name, values in sample_arrays.items():
         if len(values) != expected_samples:
             raise ValueError(
@@ -1157,13 +1177,119 @@ def filter_slap2_acquisition(
         'meta_path': selected_meta_paths[0],
         'trial_num_frames': trial_num_frames[n_excluded_trials:trial_end],
         'frame_line_idxs': frame_line_idxs[sample_start:sample_end],
-        'F0': f0_data[sample_start:sample_end],
-        'dF_denoised': df_denoised_data[sample_start:sample_end],
-        'events': events_data[sample_start:sample_end],
+        'traces': {
+            name: values[sample_start:sample_end]
+            for name, values in traces.items()
+        },
     }
 
 
-def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, harp_data, trial_line_time_maps=None, primary_qc=None, qc_folder=None, dat_paths=None, plane_key=None, acquisition_resolution=None, continuous_mode=False):
+SUPPORTED_TEMPORAL_TRACES = (
+    'raw_f',
+    'f0',
+    'dF',
+    'dF_denoised',
+    'events',
+    'dff',
+)
+
+
+def load_temporal_traces(temporal_sources):
+    """Load supported temporal datasets and normalize F0 to f0."""
+    traces = {}
+    for source_name in temporal_sources:
+        canonical_name = 'f0' if source_name == 'F0' else source_name
+        if canonical_name not in SUPPORTED_TEMPORAL_TRACES:
+            continue
+        if canonical_name in traces:
+            raise ValueError(
+                f"Temporal sources contain both f0 and F0; keep only one baseline trace."
+            )
+        traces[canonical_name] = temporal_sources[source_name][()]
+    return traces
+
+
+def read_summary_polarity(experiment_summary):
+    """Return a valid root or parameter polarity, otherwise None."""
+    for path in ('polarity', 'params/polarity'):
+        if path not in experiment_summary:
+            continue
+        values = np.asarray(experiment_summary[path][()]).reshape(-1)
+        if values.size == 1 and values[0] in (-1, 1):
+            return int(values[0])
+    return None
+
+
+def resolve_summary_polarity(experiment_summary, polarity_override=None):
+    """Use summary polarity first, with an optional validated CLI fallback."""
+    stored_polarity = read_summary_polarity(experiment_summary)
+    if polarity_override not in (None, -1, 1):
+        raise ValueError("polarity_override must be None, 1, or -1")
+    if (
+        stored_polarity is not None
+        and polarity_override is not None
+        and stored_polarity != polarity_override
+    ):
+        raise ValueError(
+            f"CLI polarity {polarity_override} disagrees with experiment summary "
+            f"polarity {stored_polarity}."
+        )
+    return stored_polarity if stored_polarity is not None else polarity_override
+
+
+def add_derived_dff(traces, polarity, plane_name):
+    """Add dff when its required source traces and polarity are available."""
+    if not traces:
+        warnings.warn(
+            f"{plane_name} has none of the supported temporal traces: "
+            f"{', '.join(SUPPORTED_TEMPORAL_TRACES)}.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return traces
+    if 'dff' in traces:
+        return traces
+
+    missing = []
+    if polarity not in (-1, 1):
+        missing.append('polarity')
+    if 'f0' not in traces:
+        missing.append('f0')
+    delta_name = next(
+        (name for name in ('dF_denoised', 'dF') if name in traces),
+        None,
+    )
+    if delta_name is None and 'raw_f' not in traces:
+        missing.append('dF_denoised, dF, or raw_f')
+    if missing:
+        warnings.warn(
+            f"{plane_name} has no dff trace and cannot calculate one; missing "
+            f"{', '.join(missing)}.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return traces
+
+    f0_data = np.asarray(traces['f0'])
+    numerator = (
+        np.asarray(traces[delta_name])
+        if delta_name is not None
+        else np.asarray(traces['raw_f']) - f0_data
+    )
+    if numerator.shape != f0_data.shape:
+        warnings.warn(
+            f"{plane_name} has no dff trace and cannot calculate one because "
+            f"the numerator shape {numerator.shape} does not match f0 shape {f0_data.shape}.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return traces
+
+    traces['dff'] = int(polarity) * numerator / (f0_data + 1e-6)
+    return traces
+
+
+def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, harp_data, trial_line_time_maps=None, primary_qc=None, qc_folder=None, dat_paths=None, plane_key=None, acquisition_resolution=None, continuous_mode=False, polarity=None):
     plane_key = plane_key or dmd_name
     """
     Extract fluorescence traces and compute HARP-aligned timestamps for one SLAP2 DMD plane.
@@ -1194,7 +1320,7 @@ def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, h
     Returns
     -------
     fluorescence : dict
-        {'F0': array, 'dF_denoised': array, 'events': array}, each (n_tp, n_ch, n_roi).
+        Available canonical temporal traces, each shaped (n_tp, n_ch, n_roi).
     timestamps : np.ndarray
         HARP-referenced timestamp per timepoint.
     trial_line_time_maps : list or None
@@ -1207,12 +1333,12 @@ def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, h
     """
     dmd_group = experiment_summary[plane_key]
     temporal_sources = dmd_group['sources']['temporal']
-
-    f0_data          = temporal_sources['F0'][()]
-    df_denoised_data = temporal_sources['dF_denoised'][()]
-    events_data      = temporal_sources['events'][()]
-
-    assert df_denoised_data.shape == f0_data.shape == events_data.shape, "Traces must have same shape"
+    traces = load_temporal_traces(temporal_sources)
+    traces = add_derived_dff(
+        traces,
+        polarity,
+        dmd_name,
+    )
 
     frame_line_idxs  = dmd_group['frame_info']['frame_line_idxs'][0]
     trial_num_frames = dmd_group['frame_info']['trial_num_frames'][()][0]
@@ -1229,16 +1355,12 @@ def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, h
         meta_paths,
         trial_num_frames,
         frame_line_idxs,
-        f0_data,
-        df_denoised_data,
-        events_data,
+        traces,
         acquisition_resolution,
     )
     trial_num_frames = filtered['trial_num_frames']
     frame_line_idxs = filtered['frame_line_idxs']
-    f0_data = filtered['F0']
-    df_denoised_data = filtered['dF_denoised']
-    events_data = filtered['events']
+    traces = filtered['traces']
     dat_paths = filtered['dat_paths']
 
     print('using slap2 acquisition:', filtered['acquisition_prefix'])
@@ -1252,13 +1374,11 @@ def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, h
         )
     lines_per_cycle = float(lines_per_cycle_arr.item())
 
-    print("###: extracted traces with shape:", f0_data.shape)
+    print("###: extracted temporal traces:", {
+        name: values.shape for name, values in traces.items()
+    })
 
-    fluorescence = {
-        'F0':          f0_data,
-        'dF_denoised': df_denoised_data,
-        'events':      events_data,
-    }
+    fluorescence = traces
 
     if dat_paths is not None:
         trial_num_cycles = slap2_sync.get_trial_num_cycles(dat_paths, len(trial_num_frames))
@@ -1281,7 +1401,7 @@ def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, h
             highest_dat_trial=acquisition_resolution['highest_dat_trial'],
             first_trial_start=harp_data['normalized_slap2_start'][0],
         )
-        print(f"PRODUCED {len(timestamps)} SLAP2 TIMESTAMPS for {len(f0_data)} (DMD{dmd_num})")
+        print(f"PRODUCED {len(timestamps)} SLAP2 TIMESTAMPS for {len(frame_line_idxs)} (DMD{dmd_num})")
         plane_qc = {
             'raw_frame_line_idxs': raw_frame_line_idxs,
             'frame_line_idxs': frame_line_idxs,
@@ -1300,7 +1420,7 @@ def sync_slap2_fluorescence(dmd_name, dmd_num, experiment_summary, meta_paths, h
         timestamps = slap2_sync.get_slap2_secondary_plane_timestamps(
             frame_line_idxs, trial_num_frames, trial_line_time_maps
         )
-        print(f"PRODUCED {len(timestamps)} SLAP2 TIMESTAMPS for {len(f0_data)} (DMD{dmd_num})")
+        print(f"PRODUCED {len(timestamps)} SLAP2 TIMESTAMPS for {len(frame_line_idxs)} (DMD{dmd_num})")
         plane_qc = {
             'raw_frame_line_idxs': raw_frame_line_idxs,
             'frame_line_idxs': frame_line_idxs,
@@ -1338,7 +1458,7 @@ def add_fluorescence(fluorescence, timestamps, dmd_name, roi_table, ophys_mod):
     Parameters
     ----------
     fluorescence : dict
-        {'F0': array, 'dF_denoised': array} — arrays shaped (n_tp, n_ch, n_roi).
+        Canonical temporal traces shaped (n_tp, n_ch, n_roi).
     timestamps : np.ndarray
         HARP-aligned timestamps, one per timepoint.
     dmd_name : str
@@ -1348,39 +1468,42 @@ def add_fluorescence(fluorescence, timestamps, dmd_name, roi_table, ophys_mod):
     ophys_mod : pynwb.ProcessingModule
         Ophys module to add the Fluorescence interface to.
     """
-    f0_data         = fluorescence['F0']
-    df_denoised_data = fluorescence['dF_denoised']
-
-    eps = 1e-6
-    dff_data = df_denoised_data / (f0_data + eps)
+    if not fluorescence:
+        return
 
     fluorescence_obj = pynwb.ophys.Fluorescence(name=f"Fluorescence_{dmd_name}")
     ophys_mod.add_data_interface(fluorescence_obj)
 
-    for ch_idx, ch_name in enumerate(["green", "red"]):
-        if ch_idx >= f0_data.shape[1]:
-            print("Channel {ch_idx}:{ch_name} not in temporal sources, skipping")
-            continue
-
-        rrs_f0 = pynwb.ophys.RoiResponseSeries(
-            name=f"{dmd_name}_F0_{ch_name}",
-            data=f0_data[:, ch_idx, :],
-            rois=roi_table,
-            unit='a.u.',
-            timestamps=timestamps,
-            description=f"F0 (raw fluorescence) traces from {dmd_name}, {ch_name} channel"
-        )
-        fluorescence_obj.add_roi_response_series(rrs_f0)
-
-        rrs_dff = pynwb.ophys.RoiResponseSeries(
-            name=f"{dmd_name}_dFF_{ch_name}",
-            data=dff_data[:, ch_idx, :],
-            rois=roi_table,
-            unit='a.u.',
-            timestamps=timestamps,
-            description=f"dFF traces from {dmd_name}, {ch_name} channel"
-        )
-        fluorescence_obj.add_roi_response_series(rrs_dff)
+    channel_names = ("green", "red")
+    for trace_name, trace_data in fluorescence.items():
+        trace_data = np.asarray(trace_data)
+        if trace_data.ndim != 3:
+            raise ValueError(
+                f"{dmd_name} {trace_name} must have shape (time, channel, ROI), "
+                f"got {trace_data.shape}."
+            )
+        if trace_data.shape[0] != len(timestamps):
+            raise ValueError(
+                f"{dmd_name} {trace_name} has {trace_data.shape[0]} samples, "
+                f"but there are {len(timestamps)} timestamps."
+            )
+        for ch_idx in range(trace_data.shape[1]):
+            ch_name = (
+                channel_names[ch_idx]
+                if ch_idx < len(channel_names)
+                else f"channel{ch_idx}"
+            )
+            response_series = pynwb.ophys.RoiResponseSeries(
+                name=f"{dmd_name}_{trace_name}_{ch_name}",
+                data=trace_data[:, ch_idx, :],
+                rois=roi_table,
+                unit='a.u.',
+                timestamps=timestamps,
+                description=(
+                    f"{trace_name} traces from {dmd_name}, {ch_name} channel"
+                ),
+            )
+            fluorescence_obj.add_roi_response_series(response_series)
 
 def add_mean_images(experiment_summary, dmd_name, ophys_mod, plane_key=None):
     plane_key = plane_key or dmd_name
@@ -1534,6 +1657,7 @@ def add_ophys_to_nwb(
     qc_folder=None,
     exclude_final_trial=False,
     allow_missing_metadata=False,
+    polarity_override=None,
 ):
     """
     Build the full ophys structure in the NWB file, iterating over DMDs (planes).
@@ -1549,6 +1673,7 @@ def add_ophys_to_nwb(
     trial_line_time_maps = None
     primary_qc = None
     secondary_qc = {}
+    polarity = resolve_summary_polarity(experiment_summary, polarity_override)
     selected_acquisition_prefix = None
     excluded_trial_count = None
 
@@ -1625,6 +1750,7 @@ def add_ophys_to_nwb(
             plane_key=plane,
             acquisition_resolution=acquisition_resolution,
             continuous_mode=continuous_mode,
+            polarity=polarity,
         )
         if selected_acquisition_prefix is None:
             selected_acquisition_prefix = plane_qc['acquisition_prefix']
