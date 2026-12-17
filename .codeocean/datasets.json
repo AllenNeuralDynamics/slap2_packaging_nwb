@@ -2,12 +2,12 @@
 	"version": 1,
 	"attached_datasets": [
 		{
-			"id": "2b1505e3-eabf-49a4-8785-9dbcab2ad732",
-			"mount": "slap2_processed"
-		},
-		{
 			"id": "c7b9111a-0e20-463d-ad65-90208692b00f",
 			"mount": "slap2_session"
+		},
+		{
+			"id": "ed5ca12f-a920-4212-b304-7f707cbe2796",
+			"mount": "slap2_processed"
 		}
 	]
 }
